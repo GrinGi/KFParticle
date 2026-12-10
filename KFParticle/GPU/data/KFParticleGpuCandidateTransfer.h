@@ -329,8 +329,14 @@ enum KFParticleGpuCandidateFlags
   KFGpuCandidateBuildFailed = 1u << 1,       ///< Candidate construction failed.
   KFGpuCandidateLineDca = 1u << 2,           ///< Line-DCA construction mode flag.
   KFGpuCandidateEnergyFit = 1u << 3,         ///< Energy-fit construction mode flag.
-  KFGpuCandidateSelectionRejected = 1u << 4  ///< Candidate failed a subsequent selection step.
+  KFGpuCandidateSelectionRejected = 1u << 4, ///< Candidate failed a subsequent selection step.
+  KFGpuCandidatePublicV0 = 1u << 5          ///< Direct V0 passed ConstructV0's public (not side-list) cuts.
 };
+
+KFPARTICLE_GPU_HOST_DEVICE inline bool KFParticleGpuIsPublicV0Species(int pdg)
+{
+  return pdg == 310 || pdg == 3122 || pdg == -3122;
+}
 
 /** @brief Persistent construction/operation outcome, independent of topology and later selection. */
 enum KFParticleGpuCandidateOperationStatus : unsigned int

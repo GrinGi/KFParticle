@@ -2708,6 +2708,22 @@ XPU_D void KFParticleGpuResetTwoDaughterGenerationState::operator()(
   selection.Cursor(thread) = 0u;
 }
 
+namespace {
+  XPU_D inline void EvaluateRoutedSelection(
+    const KFParticleGpuKernels& state, const KFParticleGpuFitState& candidate,
+    const KFParticleGpuTwoDaughterRoutingDescriptor& descriptor, unsigned int candidateIndex,
+    unsigned int eventIndex, KFParticleGpuV0SelectionResult& result)
+  {
+    auto& flags = state.Candidates().Metadata().Flags(candidateIndex);
+    bool publish = false;
+    KFParticleGpuSelection::EvaluateV0Selection(
+      candidate, flags, candidateIndex, descriptor.channelId, eventIndex,
+      state.PrimaryVertices(), state.Events()[eventIndex].primaryVertices, descriptor.selection,
+      result, KFParticleGpuIsPublicV0Species(descriptor.motherPdg) ? &publish : nullptr);
+    if (publish) flags |= KFGpuCandidatePublicV0;
+  }
+}
+
 XPU_EXPORT(KFParticleGpuEvaluateTwoDaughterGenerationSelection);
 XPU_D void KFParticleGpuEvaluateTwoDaughterGenerationSelection::operator()(
   context& context,
@@ -2723,8 +2739,6 @@ XPU_D void KFParticleGpuEvaluateTwoDaughterGenerationSelection::operator()(
     MakeConstView(state.CandidateDescriptorIndices());
   const KFParticleGpuTwoDaughterRoutingView& routing =
     state.TwoDaughterRouting();
-  const KFParticleGpuConstVertexSoAView& primaryVertices =
-    state.PrimaryVertices();
   const KFParticleGpuEventDesc* events = state.Events();
   const KFParticleGpuV0SelectionResultView& selectionResults =
     state.SelectionResults();
@@ -2752,16 +2766,7 @@ XPU_D void KFParticleGpuEvaluateTwoDaughterGenerationSelection::operator()(
   KFParticleGpuFitState candidate;
   LoadCandidateFit(candidates, candidateIndex, candidate);
   KFParticleGpuV0SelectionResult result;
-  KFParticleGpuSelection::EvaluateV0Selection(
-    candidate,
-    candidates.Metadata().Flags(candidateIndex),
-    candidateIndex,
-    descriptor.channelId,
-    eventIndex,
-    primaryVertices,
-    events[eventIndex].primaryVertices,
-    descriptor.selection,
-    result);
+  EvaluateRoutedSelection(state, candidate, descriptor, candidateIndex, eventIndex, result);
   if (selectionResults.CanStore(candidateIndex)) {
     selectionResults.Result(candidateIndex) = result;
   }
@@ -3357,16 +3362,7 @@ namespace
                                                            + routed.descriptorIndex].constructed, 1u);
       if (evaluateSelection) {
         KFParticleGpuV0SelectionResult result;
-        KFParticleGpuSelection::EvaluateV0Selection(
-          mother,
-          state.Candidates().Metadata().Flags(candidateIndex),
-          candidateIndex,
-          descriptor.channelId,
-          domain.inputDescriptorIndex,
-          state.PrimaryVertices(),
-          state.Events()[domain.inputDescriptorIndex].primaryVertices,
-          descriptor.selection,
-          result);
+        EvaluateRoutedSelection(state, mother, descriptor, candidateIndex, domain.inputDescriptorIndex, result);
         state.SelectionResults().Result(candidateIndex) = result;
         if (KFParticleGpuSelection::IsSelected(result)) {
           xpu::atomic_add(
@@ -3583,15 +3579,7 @@ XPU_D void KFParticleGpuEvaluateTwoDaughterBatchSelection::operator()(
   KFParticleGpuFitState candidate;
   LoadCandidateFit(candidates, candidateIndex, candidate);
   KFParticleGpuV0SelectionResult result;
-  KFParticleGpuSelection::EvaluateV0Selection(candidate,
-                                              candidates.Metadata().Flags(candidateIndex),
-                                              candidateIndex,
-                                              descriptor.channelId,
-                                              domain.inputDescriptorIndex,
-                                              state.PrimaryVertices(),
-                                              state.Events()[domain.inputDescriptorIndex].primaryVertices,
-                                              descriptor.selection,
-                                              result);
+  EvaluateRoutedSelection(state, candidate, descriptor, candidateIndex, domain.inputDescriptorIndex, result);
   state.SelectionResults().Result(candidateIndex) = result;
   if (KFParticleGpuSelection::IsSelected(result)) {
     xpu::atomic_add(&transaction.DomainChannelStatuses()[domain.channelStatuses.offset

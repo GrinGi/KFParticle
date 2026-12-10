@@ -663,9 +663,12 @@ namespace KFParticleGpuSelection
     const KFParticleGpuFitState& candidate,
     const KFParticleGpuConstVertexSoAView& primaryVertices,
     const KFParticleGpuRange& vertexRange,
-    KFParticleGpuV0LineTopologyResult& nearestResult)
+    KFParticleGpuV0LineTopologyResult& nearestResult,
+    float* minimumDecaySignificance = nullptr, bool* publicPointing = nullptr)
   {
     ResetLineTopology(nearestResult);
+    if (minimumDecaySignificance) *minimumDecaySignificance = 1.e8f;
+    if (publicPointing) *publicPointing = false;
     if (vertexRange.size == 0u || vertexRange.offset > primaryVertices.Size()
         || vertexRange.size > primaryVertices.Size() - vertexRange.offset) {
       return false;
@@ -677,9 +680,23 @@ namespace KFParticleGpuSelection
       LoadVertexState(primaryVertices, vertexIndex, vertex);
       KFParticleGpuV0LineTopologyResult current;
       if (!BuildV0LineTopology(candidate, vertex, current)) {
+        // An unusable constraint must not let a different PV promote this V0.
+        if (minimumDecaySignificance) *minimumDecaySignificance = -1.e8f;
         continue;
       }
       current.primaryVertexIndex = static_cast<int>(vertexIndex);
+      if (minimumDecaySignificance) {
+        const float ldL = current.decayLength / current.decayLengthError;
+        if (ldL < *minimumDecaySignificance) *minimumDecaySignificance = ldL;
+      }
+      if (publicPointing) {
+        // CPU GetDistanceToVertexLine requires a valid variance for the 3-sigma test.
+        const float dot = (vertex.X() - candidate.X()) * candidate.Px()
+                        + (vertex.Y() - candidate.Y()) * candidate.Py()
+                        + (vertex.Z() - candidate.Z()) * candidate.Pz();
+        *publicPointing |= dot < 0.f || (!(current.status & KFGpuV0LineTopologyDegenerateCovariance)
+                                         && current.lineDistance < 3.f * current.lineDistanceError);
+      }
       if ((nearestResult.status & KFGpuV0LineTopologyValid) == 0u
           || current.lineDistance < nearestResult.lineDistance) {
         nearestResult = current;
@@ -856,8 +873,10 @@ namespace KFParticleGpuSelection
     const KFParticleGpuConstVertexSoAView& primaryVertices,
     const KFParticleGpuRange& vertexRange,
     const KFParticleGpuV0SelectionConfig& config,
-    KFParticleGpuV0SelectionResult& result)
+    KFParticleGpuV0SelectionResult& result,
+    bool* publicV0 = nullptr)
   {
+    if (publicV0) *publicV0 = false;
     result = KFParticleGpuV0SelectionResult();
     result.candidateIndex = candidateIndex;
     result.channelId = channelId;
@@ -907,8 +926,10 @@ namespace KFParticleGpuSelection
     if (needsPrimaryVertex && config.topologyMode == KFGpuV0TopologyLine) {
       KFParticleGpuV0LineTopologyResult nearestLine;
       KFParticleGpuV0LineTopologyResult bestLine;
+      float minLdL;
+      bool pointing;
       const bool nearestFound = FindNearestV0LineTopology(
-        candidate, primaryVertices, vertexRange, nearestLine);
+        candidate, primaryVertices, vertexRange, nearestLine, publicV0 ? &minLdL : nullptr, publicV0 ? &pointing : nullptr);
       const bool bestFound = FindBestV0LineTopology(
         candidate, primaryVertices, vertexRange, bestLine);
       result.topologyStatus = bestFound ? bestLine.status : nearestLine.status;
@@ -928,6 +949,17 @@ namespace KFParticleGpuSelection
       result.observables.bestPrimaryVertexDecayLength = nearestLine.decayLength;
       result.observables.bestPrimaryVertexDecayLengthError = nearestLine.decayLengthError;
       result.observables.bestPrimaryVertexLdL = nearestLine.decayLdL;
+
+      // Default K0S/Lambda channels use secondary tracks (pvIndex=-1).
+      // CPU saves the mother before mass/topology classification. Its distance
+      // lower cut (-5 cm) is automatic for this nonnegative displacement.
+      if (publicV0) {
+        *publicV0 = !(result.rejectionReasons & KFGpuV0SelectionRejectBuild) && pointing
+                    && candidate.NDF() > 0 && candidate.Chi2() > 0.f
+                    && result.observables.geometricChi2PerNdf < config.maxGeometricChi2PerNdf
+                    && nearestLine.lineDistance < config.maxPrimaryVertexDistance
+                    && minLdL > config.minSecondaryLdL;
+      }
 
       if (config.maxPrimaryVertexDistance >= 0.f
           && nearestLine.lineDistance >= config.maxPrimaryVertexDistance) {

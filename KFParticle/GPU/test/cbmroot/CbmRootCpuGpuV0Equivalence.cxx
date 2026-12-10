@@ -106,7 +106,7 @@ namespace
                  float px,
                  float py,
                  float pz,
-                 float y)
+                 float y, float covarianceScale = 1.f)
   {
     // A small DCA residual keeps the CPU finder away from its chi2 == 0
     // rejection guard. The parabolic field exercises the shared full-field
@@ -125,7 +125,7 @@ namespace
       0.0004f,  0.0007f, 0.0180f, -0.0003f, 0.0004f, -0.0002f,
       0.0008f, -0.0006f, 0.0220f};
     for (unsigned int component = 0u; component < 21u; ++component) {
-      tracks.SetCovariance(covariance[component], component, index);
+      tracks.SetCovariance(covarianceScale * covariance[component], component, index);
     }
     const float field[10] = {0.002f, 0.0002f, 0.00001f,
                              0.100f, 0.0010f, 0.00005f,
@@ -145,16 +145,16 @@ namespace
                  KFPTrackVector& first,
                  KFPTrackVector& last,
                  std::vector<float>& chiToPrimaryVertex,
-                 std::vector<KFVertex>& primaryVertices)
+                 std::vector<KFVertex>& primaryVertices, float covarianceScale = 1.f)
   {
     first.Resize(2u);
     last.Resize(2u);
     // Daughters miss the primary vertex individually, while their summed
     // momentum points from it to the secondary vertex at x = 5 cm.
-    FillTrack(first, 0u, test.firstPdg, test.firstCharge, test.firstSourceId, 0.32f, 0.10f, 0.05f, 0.f);
-    FillTrack(first, 1u, test.secondPdg, test.secondCharge, test.secondSourceId, 0.23f, -0.10f, -0.05f, 0.01f);
-    FillTrack(last, 0u, test.firstPdg, test.firstCharge, test.firstSourceId, 0.32f, 0.10f, 0.05f, 0.f);
-    FillTrack(last, 1u, test.secondPdg, test.secondCharge, test.secondSourceId, 0.23f, -0.10f, -0.05f, 0.01f);
+    for (auto* tracks : {&first, &last}) {
+      FillTrack(*tracks, 0u, test.firstPdg, test.firstCharge, test.firstSourceId, 0.32f, 0.10f, 0.05f, 0.f, covarianceScale);
+      FillTrack(*tracks, 1u, test.secondPdg, test.secondCharge, test.secondSourceId, 0.23f, -0.10f, -0.05f, 0.01f, covarianceScale);
+    }
     chiToPrimaryVertex = {25.f, 25.f};
     primaryVertices = {MakePrimaryVertex()};
   }
@@ -655,7 +655,7 @@ namespace
     KFPTrackVector last;
     std::vector<float> chiToPrimaryVertex;
     std::vector<KFVertex> primaryVertices;
-    MakeInput(test, first, last, chiToPrimaryVertex, primaryVertices);
+    MakeInput(test, first, last, chiToPrimaryVertex, primaryVertices, 0.05f);
 
     KFParticleGpuFinder::Options options;
     options.initializeXpuIfNeeded = false;
@@ -706,7 +706,7 @@ namespace
     KFPTrackVector secondLast;
     std::vector<float> secondChi;
     std::vector<KFVertex> secondVertices;
-    MakeInput(firstCase, firstTracks, firstLast, firstChi, firstVertices);
+    MakeInput(firstCase, firstTracks, firstLast, firstChi, firstVertices, 0.05f);
     MakeInput(secondCase, secondTracks, secondLast, secondChi, secondVertices);
 
     ::kfparticle::gpu::GpuBatchLimits limits;
@@ -757,12 +757,13 @@ namespace
       Require(!result.fullDiagnosticSnapshot && result.rawCandidates.empty()
                 && result.channels.empty(),
               "publishable batch event retained full diagnostics");
+      Require(result.candidates > 0u, "expected a fitted two-track mother in each raw pool");
       Require(std::any_of(result.materializedParticles.begin(),
                           result.materializedParticles.end(),
                           [](const KFParticle& particle) {
                             return particle.GetPDG() == 310;
-                          }),
-              "publishable batch event lost its K0S result");
+                          }) == (result.sourceEventId == 910u),
+              "compact K0S publication did not distinguish above/below-threshold significance");
     }
 
     std::cout << "PASS cbmroot-gpu-publishable-batch-output"

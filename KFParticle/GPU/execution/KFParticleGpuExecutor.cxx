@@ -658,6 +658,7 @@ namespace kfparticle::gpu
       const char* referenceOption = settings.inheritEnvironment
         ? std::getenv("KFPARTICLE_GPU_HOST_RESULT_REFERENCE") : nullptr;
       const bool referenceMaterialization = referenceOption && std::string(referenceOption) == "1";
+      std::vector<unsigned char> withheld(materializeOutput ? candidates.Size() : 0u);
       for (unsigned int eventIndex = 0u; eventIndex < results.size(); ++eventIndex) {
         auto& result = results[eventIndex];
         const auto& eventResult = eventResults[eventIndex];
@@ -730,6 +731,8 @@ namespace kfparticle::gpu
                   || (metadata.Flags(index) & KFGpuCandidateValid) == 0u) {
                 continue;
               }
+              withheld.at(index) = KFParticleGpuMaterializer::WithholdFromPublication(candidateView, index, withheld);
+              if (withheld[index]) continue;
               if (performanceMonitoring) {
                 RecordOutputSignature(candidateView, index, result);
               }
@@ -852,6 +855,7 @@ namespace kfparticle::gpu
           request.event = &hostEvents[eventIndex];
           request.includeAllInputTracks = true;
           request.completePublicationPlan = true;
+          request.withheld = &withheld;
           request.validatedPublicationInput = validatedPublicationInput;
           request.workspace = referenceMaterialization ? nullptr : &worker.workspace;
           request.timing = performanceMonitoring ? &worker.timing : nullptr;

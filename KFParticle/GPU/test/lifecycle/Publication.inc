@@ -342,6 +342,23 @@
     compareReference(publicationRequest);
     compareCommitted(publicationRequest);
 
+    std::vector<unsigned char> hidden(4u);
+    publicationRequest.withheld = &hidden;
+    for (bool publish : {false, true}) {
+      if (publish) candidates.Metadata().Flags(0u) |= KFGpuCandidatePublicV0;
+      for (unsigned int i = 0; i < hidden.size(); ++i) {
+        hidden[i] = KFParticleGpuMaterializer::WithholdFromPublication(MakeConstView(candidates), i, hidden);
+        assert(bool(hidden[i]) == !publish);
+      }
+      const auto output = KFParticleGpuMaterializer::Build(publicationRequest);
+      assert(output.Succeeded() && output.particles.size() == (publish ? 8u : 4u));
+      assert(candidates.Size() == 4u && candidates.Metadata().Pdg(1u) == 3312);
+      compareReference(publicationRequest);
+      compareCommitted(publicationRequest);
+    }
+    candidates.Metadata().Flags(0u) = KFGpuCandidateValid;
+    publicationRequest.withheld = nullptr;
+
     // Scratch ownership must not affect either leaf dependency discovery or
     // atomic publication. Reuse one workspace across successful/failed modes.
     KFParticleGpuMaterializationWorkspace modeWorkspace;

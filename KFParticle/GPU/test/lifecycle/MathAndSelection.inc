@@ -455,6 +455,40 @@
     assert(AlmostEqual(
       result.observables.bestPrimaryVertexDecayLength, 2.69427f, 1.e-4f));
 
+    auto cuts = config;
+    cuts.maxGeometricChi2PerNdf = 3.f;
+    cuts.minSecondaryLdL = 0.f;
+    cuts.expectedMass = 99.f;
+    cuts.expectedMassSigma = 0.01f;
+    cuts.massSigmaCut = 1.f;
+    const auto publishes = [&](const KFParticleGpuFitState& mother) {
+      bool publish = false;
+      KFParticleGpuSelection::EvaluateV0Selection(
+        mother, validFlags, 7u, KFGpuChannelK0ShortToPiPlusPiMinus, 2u,
+        MakeConstView(vertices), KFParticleGpuRange(0u, 1u), cuts, result, &publish);
+      return publish;
+    };
+    assert(publishes(candidate));
+    assert(KFParticleGpuSelection::HasRejection(result, KFGpuV0SelectionRejectMass));
+    cuts.minSecondaryLdL = result.observables.bestPrimaryVertexLdL;
+    assert(!publishes(candidate));
+    cuts.minSecondaryLdL = 0.f;
+    auto boundary = candidate;
+    boundary.Chi2() = cuts.maxGeometricChi2PerNdf;
+    assert(!publishes(boundary));
+    boundary.Chi2() = 0.f;
+    assert(!publishes(boundary));
+
+    float pv2p[6] = {0.f, 10.f, 0.f, 4.f, 0.f, 0.f}, pv2c[12] = {}, pv2chi[2] = {};
+    int pv2i[2 * KFParticleGpuVertexSoALayout::NumberOfIntegerComponents] = {};
+    for (unsigned int i = 0; i < 12; ++i) pv2c[i] = vertexCovariances[i / 2];
+    KFParticleGpuVertexSoAView twoPVs(pv2p, pv2c, pv2chi, pv2i, 2u, 2u);
+    bool publicWithTwoPVs = true;
+    KFParticleGpuSelection::EvaluateV0Selection(
+      candidate, validFlags, 7u, KFGpuChannelK0ShortToPiPlusPiMinus, 2u,
+      MakeConstView(twoPVs), KFParticleGpuRange(0u, 2u), cuts, result, &publicWithTwoPVs);
+    assert(result.observables.bestPrimaryVertexLdL > 0.f && !publicWithTwoPVs);
+
     config.maxPrimaryVertexDistance = 4.f;
     KFParticleGpuSelection::EvaluateV0Selection(
       candidate, validFlags, 7u, KFGpuChannelK0ShortToPiPlusPiMinus, 2u,

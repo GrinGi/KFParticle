@@ -34,6 +34,7 @@
 #define KFPARTICLEGPUMATH_H
 
 #include "data/KFParticleGpuFitState.h"
+#include <cfloat>
 
 /**
  * @brief Numerical primitives shared by host reference paths and device reconstruction.
@@ -3385,171 +3386,124 @@ namespace KFParticleGpuMath
     return true;
   }
 
+  // Three-coordinate Kalman updates can lose their last pivot in float. Keep the
+  // innovation, gain and covariance correction in double until writing the fit state.
+  KFPARTICLE_GPU_HOST_DEVICE inline bool InvertInnovation3(const double s[6], double inv[3][3])
+  {
+    double scale = 0.;
+    for (int i = 0; i < 6; ++i) {
+      const double v = s[i] < 0. ? -s[i] : s[i];
+      if (!(v <= DBL_MAX)) return false;
+      if (v > scale) scale = v;
+    }
+    const double tol = 8. * DBL_EPSILON * scale;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      // Retain a finite response for rank-deficient measurements (e.g. an exact
+      // point on a straight line). Do not clamp a resolved small or negative pivot.
+      const double shift = attempt ? (16. * tol > 1.e-12 ? 16. * tol : 1.e-12) : 0.;
+      double a[3][6];
+      for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+        a[i][j] = s[KFParticleGpuFitState::CovarianceIndex(i,j)] + (i == j ? shift : 0.);
+        a[i][3+j] = i == j ? 1. : 0.;
+      }
+      bool usable = true;
+      for (int k = 0; k < 3; ++k) {
+        int pivot = k;
+        for (int i = k + 1; i < 3; ++i) {
+          const double candidate = a[i][k] < 0. ? -a[i][k] : a[i][k];
+          const double current = a[pivot][k] < 0. ? -a[pivot][k] : a[pivot][k];
+          if (candidate > current) pivot = i;
+        }
+        const double diag = a[pivot][k];
+        if (!(diag > tol || diag < -tol)) { usable = false; break; }
+        if (pivot != k) for (int j = 0; j < 6; ++j) {
+          const double tmp = a[k][j]; a[k][j] = a[pivot][j]; a[pivot][j] = tmp;
+        }
+        for (int j = k; j < 6; ++j) a[k][j] /= diag;
+        for (int i = 0; i < 3; ++i) if (i != k) {
+          const double factor = a[i][k];
+          for (int j = k; j < 6; ++j) a[i][j] -= factor * a[k][j];
+        }
+      }
+      if (!usable) continue;
+      for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) inv[i][j] = a[i][3+j];
+      return true;
+    }
+    return false;
+  }
+
+  KFPARTICLE_GPU_HOST_DEVICE inline bool UpdatePointMeasurement(
+    KFParticleGpuFitState& particle, const double p[7], const double c[28],
+    const double innovation[6], const double residual[3], const double h[7][3],
+    const double cross[3][3], bool limitChi2)
+  {
+    double inv[3][3], gain[7][3], update[28];
+    if (!InvertInnovation3(innovation, inv)) return false;
+    double chi2 = 0.;
+    for (int j = 0; j < 3; ++j) {
+      for (int k = 0; k < 3; ++k) chi2 += residual[j] * inv[j][k] * residual[k];
+      for (int i = 0; i < 7; ++i)
+        gain[i][j] = h[i][0]*inv[0][j] + h[i][1]*inv[1][j] + h[i][2]*inv[2][j];
+    }
+    if ((limitChi2 && chi2 > 1.e9) || !(chi2 + particle.Chi2() <= FLT_MAX
+                                        && chi2 + particle.Chi2() >= -FLT_MAX)) return false;
+    double corrected[7];
+    for (int i = 0; i < 7; ++i) {
+      corrected[i] = p[i] + gain[i][0]*residual[0] + gain[i][1]*residual[1] + gain[i][2]*residual[2];
+      if (!(corrected[i] <= FLT_MAX && corrected[i] >= -FLT_MAX)) return false;
+      for (int j = 0; j <= i; ++j) {
+        const int ij = KFParticleGpuFitState::CovarianceIndex(i,j);
+        update[ij] = c[ij] - (gain[i][0]*h[j][0] + gain[i][1]*h[j][1] + gain[i][2]*h[j][2]);
+      }
+    }
+    // Position cross-correlation: add M + M^T, M = K * cross * (I-K)^T.
+    double mid[3][3] = {}, m[3][3] = {};
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k) mid[i][j] += cross[i][k]*((j == k ? 1. : 0.)-gain[j][k]);
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k) m[i][j] += gain[i][k]*mid[k][j];
+    for (int i = 0; i < 3; ++i) for (int j = 0; j <= i; ++j)
+      update[KFParticleGpuFitState::CovarianceIndex(i,j)] += m[i][j]+m[j][i];
+    for (int i = 0; i < 28; ++i) if (!(update[i] <= FLT_MAX && update[i] >= -FLT_MAX)) return false;
+    for (int i = 0; i < 7; ++i) particle.Parameter(i) = static_cast<float>(corrected[i]);
+    for (int i = 0; i < 28; ++i) particle.Covariance(i) = static_cast<float>(update[i]);
+    particle.Chi2() = static_cast<float>(particle.Chi2() + chi2);
+    return true;
+  }
+
   /**
    * @brief Fit a daughter to the current vertex while adding its momentum and energy to the mother.
    * Uses the three-position residual and summed position covariance for the Kalman update of
    * (x,y,z,px,py,pz,E), then adds the supplied position cross-correlation correction.
    * On success adds two NDF and daughterCharge, accumulates chi2, and resets SFromDecay.
    * No mass constraint, transport, or daughter-mass bookkeeping is performed here.
-   * @return False, without changing particle, if the chi2 increment is NaN or exceeds 1e9.
-   * A true return does not certify covariance positivity or finite output; no post-update check is made.
+   * @return False, without changing particle, for an unusable innovation, a nonrepresentable
+   * update or a chi2 increment exceeding 1e9. Success does not certify covariance positivity.
    */
   KFPARTICLE_GPU_HOST_DEVICE inline bool AddDaughterWithEnergyFit(
     KFParticleGpuFitState& particle,
     const KFParticleGpuMeasurement& measurement,
     int daughterCharge)
   {
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
-    float mS[6] = {
-      particle.Covariance(0) + measurement.Covariance(0),
-      particle.Covariance(1) + measurement.Covariance(1),
-      particle.Covariance(2) + measurement.Covariance(2),
-      particle.Covariance(3) + measurement.Covariance(3),
-      particle.Covariance(4) + measurement.Covariance(4),
-      particle.Covariance(5) + measurement.Covariance(5)};
-
-    InvertCholetsky3(mS);
-
-    const float zeta[3] = {
-      measurement.Parameter(0) - particle.X(),
-      measurement.Parameter(1) - particle.Y(),
-      measurement.Parameter(2) - particle.Z()};
-
-    const float dChi2 =
-      (mS[0] * zeta[0] + mS[1] * zeta[1] + mS[3] * zeta[2]) * zeta[0]
-      + (mS[1] * zeta[0] + mS[2] * zeta[1] + mS[4] * zeta[2]) * zeta[1]
-      + (mS[3] * zeta[0] + mS[4] * zeta[1] + mS[5] * zeta[2]) * zeta[2];
-
-    if (dChi2 > 1.e9f || dChi2 != dChi2) {
-      return false;
-    }
-
-    float K[3][3];
-    KFPARTICLE_GPU_UNROLL
-    for (int i = 0; i < 3; ++i) {
-      KFPARTICLE_GPU_UNROLL
-      for (int j = 0; j < 3; ++j) {
-        K[i][j] = 0.f;
-        KFPARTICLE_GPU_UNROLL
-        for (int k = 0; k < 3; ++k) {
-          K[i][j] += particle.Covariance(i, k) * mS[KFParticleGpuFitState::CovarianceIndex(k, j)];
-        }
-      }
-    }
-
-    float mCHt0[7];
-    float mCHt1[7];
-    float mCHt2[7];
-
-    mCHt0[0] = particle.Covariance(0);
-    mCHt1[0] = particle.Covariance(1);
-    mCHt2[0] = particle.Covariance(3);
-    mCHt0[1] = particle.Covariance(1);
-    mCHt1[1] = particle.Covariance(2);
-    mCHt2[1] = particle.Covariance(4);
-    mCHt0[2] = particle.Covariance(3);
-    mCHt1[2] = particle.Covariance(4);
-    mCHt2[2] = particle.Covariance(5);
-    mCHt0[3] = particle.Covariance(6) - measurement.Covariance(6);
-    mCHt1[3] = particle.Covariance(7) - measurement.Covariance(7);
-    mCHt2[3] = particle.Covariance(8) - measurement.Covariance(8);
-    mCHt0[4] = particle.Covariance(10) - measurement.Covariance(10);
-    mCHt1[4] = particle.Covariance(11) - measurement.Covariance(11);
-    mCHt2[4] = particle.Covariance(12) - measurement.Covariance(12);
-    mCHt0[5] = particle.Covariance(15) - measurement.Covariance(15);
-    mCHt1[5] = particle.Covariance(16) - measurement.Covariance(16);
-    mCHt2[5] = particle.Covariance(17) - measurement.Covariance(17);
-    mCHt0[6] = particle.Covariance(21) - measurement.Covariance(21);
-    mCHt1[6] = particle.Covariance(22) - measurement.Covariance(22);
-    mCHt2[6] = particle.Covariance(23) - measurement.Covariance(23);
-
-    float k0[7];
-    float k1[7];
-    float k2[7];
-    KFPARTICLE_GPU_UNROLL
+    double p[7], c[28], h[7][3], innovation[6], residual[3], cross[3][3];
     for (int i = 0; i < 7; ++i) {
-      k0[i] = mCHt0[i] * mS[0] + mCHt1[i] * mS[1] + mCHt2[i] * mS[3];
-      k1[i] = mCHt0[i] * mS[1] + mCHt1[i] * mS[2] + mCHt2[i] * mS[4];
-      k2[i] = mCHt0[i] * mS[3] + mCHt1[i] * mS[4] + mCHt2[i] * mS[5];
-    }
-
-    particle.Px() += measurement.Parameter(3);
-    particle.Py() += measurement.Parameter(4);
-    particle.Pz() += measurement.Parameter(5);
-    particle.E() += measurement.Parameter(6);
-
-    particle.Covariance(9) += measurement.Covariance(9);
-    particle.Covariance(13) += measurement.Covariance(13);
-    particle.Covariance(14) += measurement.Covariance(14);
-    particle.Covariance(18) += measurement.Covariance(18);
-    particle.Covariance(19) += measurement.Covariance(19);
-    particle.Covariance(20) += measurement.Covariance(20);
-    particle.Covariance(24) += measurement.Covariance(24);
-    particle.Covariance(25) += measurement.Covariance(25);
-    particle.Covariance(26) += measurement.Covariance(26);
-    particle.Covariance(27) += measurement.Covariance(27);
-
-    KFPARTICLE_GPU_UNROLL
-    for (int i = 0; i < 7; ++i) {
-      particle.Parameter(i) += k0[i] * zeta[0] + k1[i] * zeta[1] + k2[i] * zeta[2];
-    }
-
-    for (int i = 0, k = 0; i < 7; ++i) {
-      for (int j = 0; j <= i; ++j, ++k) {
-        particle.Covariance(k) -=
-          k0[i] * mCHt0[j] + k1[i] * mCHt1[j] + k2[i] * mCHt2[j];
+      p[i] = double(particle.Parameter(i)) + (i >= 3 ? measurement.Parameter(i) : 0.f);
+      for (int j = 0; j <= i; ++j) {
+        const int ij = KFParticleGpuFitState::CovarianceIndex(i,j);
+        c[ij] = double(particle.Covariance(ij)) + (j >= 3 ? measurement.Covariance(ij) : 0.f);
       }
+      for (int j = 0; j < 3; ++j)
+        h[i][j] = double(particle.Covariance(i,j)) - (i >= 3 ? measurement.Covariance(i,j) : 0.f);
     }
-
-    float K2[3][3];
-    KFPARTICLE_GPU_UNROLL
+    for (int i = 0; i < 6; ++i) innovation[i] = double(particle.Covariance(i)) + measurement.Covariance(i);
     for (int i = 0; i < 3; ++i) {
-      KFPARTICLE_GPU_UNROLL
-      for (int j = 0; j < 3; ++j) {
-        K2[i][j] = -K[j][i];
-      }
-      K2[i][i] += 1.f;
+      residual[i] = double(measurement.Parameter(i)) - particle.Parameter(i);
+      for (int j = 0; j < 3; ++j) cross[i][j] = measurement.Correlation(i,j);
     }
-
-    float A[3][3];
-    KFPARTICLE_GPU_UNROLL
-    for (int i = 0; i < 3; ++i) {
-      KFPARTICLE_GPU_UNROLL
-      for (int j = 0; j < 3; ++j) {
-        A[i][j] = 0.f;
-        KFPARTICLE_GPU_UNROLL
-        for (int k = 0; k < 3; ++k) {
-          A[i][j] += measurement.Correlation(i, k) * K2[k][j];
-        }
-      }
-    }
-
-    float M[3][3];
-    KFPARTICLE_GPU_UNROLL
-    for (int i = 0; i < 3; ++i) {
-      KFPARTICLE_GPU_UNROLL
-      for (int j = 0; j < 3; ++j) {
-        M[i][j] = 0.f;
-        KFPARTICLE_GPU_UNROLL
-        for (int k = 0; k < 3; ++k) {
-          M[i][j] += K[i][k] * A[k][j];
-        }
-      }
-    }
-
-    particle.Covariance(0) += 2.f * M[0][0];
-    particle.Covariance(1) += M[0][1] + M[1][0];
-    particle.Covariance(2) += 2.f * M[1][1];
-    particle.Covariance(3) += M[0][2] + M[2][0];
-    particle.Covariance(4) += M[1][2] + M[2][1];
-    particle.Covariance(5) += 2.f * M[2][2];
-
+    if (!UpdatePointMeasurement(particle,p,c,innovation,residual,h,cross,true)) return false;
     particle.NDF() += 2;
     particle.Q() += daughterCharge;
     particle.SFromDecay() = 0.f;
-    particle.Chi2() += dChi2;
     return true;
   }
 
@@ -4027,153 +3981,51 @@ namespace KFParticleGpuMath
     const float decayPointCovariance[6] = {
       particle.Covariance(0), particle.Covariance(1), particle.Covariance(2),
       particle.Covariance(3), particle.Covariance(4), particle.Covariance(5)};
-    const float point[3] = {vertex.X(), vertex.Y(), vertex.Z()};
-
-    float dsdr[6];
-    const float dS = GetDStoPointLine(particle, point, dsdr);
-    if (!IsFinite(dS) || Abs(dS) > 1.e3f) {
-      return false;
+    // Build J C J^T from the original float state, without first rounding the
+    // nearly rank-two transported position covariance to float.
+    double p[7], c[28], h[7][3], jac[3][6], cj[7][3] = {};
+    double vjac[3][3], cross[3][3] = {}, residual[3], innovation[6];
+    double pp = 0., projection = 0., dx[3];
+    for (int i = 0; i < 3; ++i) {
+      const double q = particle.Parameter(i+3);
+      dx[i] = double(vertex.Parameter(i)) - particle.Parameter(i);
+      pp += q*q;
+      projection += q*dx[i];
     }
-    const float dsdp[6] = {-dsdr[0], -dsdr[1], -dsdr[2], 0.f, 0.f, 0.f};
-    float selfDerivative[36] = {};
-    float vertexDerivative[36] = {};
-    KFParticleGpuFitState transported;
-    TransportLineWithJacobian(particle,
-                              dS,
-                              dsdr,
-                              transported,
-                              dsdp,
-                              selfDerivative,
-                              vertexDerivative);
-    particle = transported;
-
-    float correlation[6][3] = {};
-    for (int row = 0; row < 6; ++row) {
-      for (int column = 0; column < 3; ++column) {
-        for (int k = 0; k < 3; ++k) {
-          correlation[row][column] +=
-            vertex.Covariance(KFParticleGpuFitState::CovarianceIndex(column, k))
-            * vertexDerivative[row * 6 + k];
-        }
+    if (pp < static_cast<double>(1.e-4f)) pp = 1.;
+    const double ds = projection/pp;
+    if (!(ds >= -1.e3 && ds <= 1.e3)) return false;
+    for (int i = 0; i < 7; ++i) p[i] = particle.Parameter(i);
+    for (int i = 0; i < 3; ++i) {
+      p[i] += ds*p[i+3];
+      residual[i] = double(vertex.Parameter(i)) - p[i];
+      for (int j = 0; j < 3; ++j) {
+        vjac[i][j] = p[i+3]*p[j+3]/pp;
+        jac[i][j] = (i == j ? 1. : 0.) - vjac[i][j];
+        jac[i][j+3] = (i == j ? ds : 0.) + p[i+3]*(dx[j]-2.*p[j+3]*ds)/pp;
       }
     }
-    for (int row = 0; row < 6; ++row) {
-      for (int column = 0; column <= row; ++column) {
-        float contribution = 0.f;
-        for (int left = 0; left < 3; ++left) {
-          for (int right = 0; right < 3; ++right) {
-            contribution += vertexDerivative[row * 6 + left]
-                            * vertex.Covariance(
-                              KFParticleGpuFitState::CovarianceIndex(left, right))
-                            * vertexDerivative[column * 6 + right];
-          }
-        }
-        particle.Covariance(row, column) += contribution;
+    for (int i = 0; i < 7; ++i) for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 6; ++k) cj[i][j] += double(particle.Covariance(i,k))*jac[j][k];
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
+      for (int k = 0; k < 3; ++k)
+        cross[i][j] += double(vertex.Covariance(KFParticleGpuFitState::CovarianceIndex(i,k)))*vjac[j][k];
+    for (int i = 0; i < 7; ++i) for (int j = 0; j <= i; ++j) {
+      double value;
+      if (i < 3) {
+        value = 0.;
+        for (int k = 0; k < 6; ++k) value += jac[i][k]*cj[k][j];
+        for (int k = 0; k < 3; ++k) value += vjac[i][k]*cross[k][j];
+      } else {
+        value = j < 3 ? cj[i][j] : double(particle.Covariance(i,j));
       }
+      c[KFParticleGpuFitState::CovarianceIndex(i,j)] = value;
     }
-
-    float inverseResidualCovariance[6] = {
-      particle.Covariance(0) + vertex.Covariance(0),
-      particle.Covariance(1) + vertex.Covariance(1),
-      particle.Covariance(2) + vertex.Covariance(2),
-      particle.Covariance(3) + vertex.Covariance(3),
-      particle.Covariance(4) + vertex.Covariance(4),
-      particle.Covariance(5) + vertex.Covariance(5)};
-    InvertCholetsky3(inverseResidualCovariance);
-
-    const float residual[3] = {
-      vertex.X() - particle.X(),
-      vertex.Y() - particle.Y(),
-      vertex.Z() - particle.Z()};
-    float gain3[3][3] = {};
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 3; ++column) {
-        for (int k = 0; k < 3; ++k) {
-          gain3[row][column] += particle.Covariance(row, k)
-                                      * inverseResidualCovariance[
-                                        KFParticleGpuFitState::CovarianceIndex(k, column)];
-        }
-      }
-    }
-
-    const int covarianceColumns[3][7] = {
-      {0, 1, 3, 6, 10, 15, 21},
-      {1, 2, 4, 7, 11, 16, 22},
-      {3, 4, 5, 8, 12, 17, 23}};
-    float measurementColumns[3][7] = {};
-    float gain[3][7] = {};
-    for (int parameter = 0; parameter < 7; ++parameter) {
-      const float c0 = particle.Covariance(covarianceColumns[0][parameter]);
-      const float c1 = particle.Covariance(covarianceColumns[1][parameter]);
-      const float c2 = particle.Covariance(covarianceColumns[2][parameter]);
-      measurementColumns[0][parameter] = c0;
-      measurementColumns[1][parameter] = c1;
-      measurementColumns[2][parameter] = c2;
-      gain[0][parameter] = c0 * inverseResidualCovariance[0]
-                           + c1 * inverseResidualCovariance[1]
-                           + c2 * inverseResidualCovariance[3];
-      gain[1][parameter] = c0 * inverseResidualCovariance[1]
-                           + c1 * inverseResidualCovariance[2]
-                           + c2 * inverseResidualCovariance[4];
-      gain[2][parameter] = c0 * inverseResidualCovariance[3]
-                           + c1 * inverseResidualCovariance[4]
-                           + c2 * inverseResidualCovariance[5];
-    }
-    for (int parameter = 0; parameter < 7; ++parameter) {
-      particle.Parameter(parameter) += gain[0][parameter] * residual[0]
-                                      + gain[1][parameter] * residual[1]
-                                      + gain[2][parameter] * residual[2];
-    }
-    for (int row = 0, packed = 0; row < 7; ++row) {
-      for (int column = 0; column <= row; ++column, ++packed) {
-        particle.Covariance(packed) -=
-          gain[0][row] * measurementColumns[0][column]
-          + gain[1][row] * measurementColumns[1][column]
-          + gain[2][row] * measurementColumns[2][column];
-      }
-    }
-
-    float oneMinusGainTranspose[3][3];
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 3; ++column) {
-        oneMinusGainTranspose[row][column] = -gain3[column][row];
-      }
-      oneMinusGainTranspose[row][row] += 1.f;
-    }
-    float intermediate[3][3] = {};
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 3; ++column) {
-        for (int k = 0; k < 3; ++k) {
-          intermediate[row][column] += correlation[k][row]
-                                       * oneMinusGainTranspose[k][column];
-        }
-      }
-    }
-    float correction[3][3] = {};
-    for (int row = 0; row < 3; ++row) {
-      for (int column = 0; column < 3; ++column) {
-        for (int k = 0; k < 3; ++k) {
-          correction[row][column] += gain3[row][k] * intermediate[k][column];
-        }
-      }
-    }
-    particle.Covariance(0) += 2.f * correction[0][0];
-    particle.Covariance(1) += correction[0][1] + correction[1][0];
-    particle.Covariance(2) += 2.f * correction[1][1];
-    particle.Covariance(3) += correction[0][2] + correction[2][0];
-    particle.Covariance(4) += correction[1][2] + correction[2][1];
-    particle.Covariance(5) += 2.f * correction[2][2];
-
-    particle.Chi2() +=
-      (inverseResidualCovariance[0] * residual[0]
-       + inverseResidualCovariance[1] * residual[1]
-       + inverseResidualCovariance[3] * residual[2]) * residual[0]
-      + (inverseResidualCovariance[1] * residual[0]
-         + inverseResidualCovariance[2] * residual[1]
-         + inverseResidualCovariance[4] * residual[2]) * residual[1]
-      + (inverseResidualCovariance[3] * residual[0]
-         + inverseResidualCovariance[4] * residual[1]
-         + inverseResidualCovariance[5] * residual[2]) * residual[2];
+    for (int i = 0; i < 7; ++i) for (int j = 0; j < 3; ++j)
+      h[i][j] = c[KFParticleGpuFitState::CovarianceIndex(i,j)];
+    for (int i = 0; i < 6; ++i) innovation[i] = c[i] + vertex.Covariance(i);
+    if (!UpdatePointMeasurement(particle,p,c,innovation,residual,h,cross,false)) return false;
+    particle.SFromDecay() += static_cast<float>(ds);
     particle.NDF() += 2;
 
     float decayDsdr[6];

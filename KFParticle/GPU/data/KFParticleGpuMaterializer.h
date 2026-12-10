@@ -282,6 +282,8 @@ struct KFParticleGpuMaterializationRequest
    * @brief Optional exclusive timing accumulator; null disables phase measurement.
    */
   KFParticleGpuMaterializationTiming* timing = nullptr;
+  /// Complete-plan readout only. Indexed by raw candidate slot; never changes the graph pool.
+  const std::vector<unsigned char>* withheld = nullptr;
 };
 
 /**
@@ -383,6 +385,23 @@ struct KFParticleGpuMaterializedEvent
 class KFParticleGpuMaterializer
 {
  public:
+  // Ranges arrive in dependency-first order. Do not export an orphan or
+  // reinsert a private daughter as a public V0 through the reference DFS.
+  static bool WithholdFromPublication(const KFParticleGpuConstCandidatePoolView& pool,
+                                      unsigned int index, const std::vector<unsigned char>& withheld)
+  {
+    const auto& m = pool.Metadata();
+    if (m.Topology(index) == KFGpuGraphTopologyTrackTrack && KFParticleGpuIsPublicV0Species(m.Pdg(index))
+        && !(m.Flags(index) & KFGpuCandidatePublicV0)) return true;
+    for (unsigned int d = 0; d < m.DirectDaughterCount(index) && d < 2; ++d) {
+      const auto kind = d ? m.DirectSecondKind(index) : m.DirectFirstKind(index);
+      const auto parent = d ? m.DirectSecondIndex(index) : m.DirectFirstIndex(index);
+      if (kind == KFGpuDirectDaughterCandidate && parent < index && m.EventIndex(parent) == m.EventIndex(index)
+          && withheld.at(parent)) return true;
+    }
+    return false;
+  }
+
   /**
    * @brief Construct a validated intermediate event graph from the requested candidate ranges.
    * General input uses an iterative ancestry walk. A complete publication plan with a reusable
@@ -437,7 +456,8 @@ class KFParticleGpuMaterializer
             result.status = KFGpuMaterializationInvalidCandidate;
             return result;
           }
-          if (metadata.OperationStatus(candidate) != KFGpuCandidateOperationAccepted
+          if ((request.withheld && request.withheld->at(candidate))
+              || metadata.OperationStatus(candidate) != KFGpuCandidateOperationAccepted
               || (metadata.Flags(candidate) & KFGpuCandidateValid) == 0u) {
             continue;
           }
@@ -982,7 +1002,8 @@ class KFParticleGpuMaterializer
           if (metadata.EventIndex(candidate) != request.eventIndex) {
             return fail(KFGpuMaterializationInvalidCandidate);
           }
-          if (metadata.OperationStatus(candidate) != KFGpuCandidateOperationAccepted
+          if ((request.withheld && request.withheld->at(candidate))
+              || metadata.OperationStatus(candidate) != KFGpuCandidateOperationAccepted
               || (metadata.Flags(candidate) & KFGpuCandidateValid) == 0u) {
             continue;
           }

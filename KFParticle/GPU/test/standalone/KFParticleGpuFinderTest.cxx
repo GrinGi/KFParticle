@@ -5,6 +5,7 @@
 #include "execution/KFParticleGpuFinder.h"
 #include "execution/KFParticleGpuRuntime.h"
 #include "KFPVertex.h"
+#include "KFParticleTopoReconstructor.h"
 
 #include <xpu/host.h>
 
@@ -39,7 +40,7 @@ namespace {
     std::vector<float> chi{25.f, 25.f};
     std::vector<KFVertex> vertices;
 
-    explicit Input(bool primary = false, float shift = 0.f)
+    explicit Input(bool primary = false, float shift = 0.f, float covarianceScale = 0.05f)
     {
       first.Resize(2u);
       last.Resize(2u);
@@ -57,7 +58,8 @@ namespace {
             i == 0u ? 0.32f : 0.23f, i == 0u ? 0.10f : -0.10f,
             i == 0u ? 0.05f : -0.05f};
           for (unsigned int j = 0u; j < 6u; ++j) { tracks->SetParameter(parameters[j], j, i); }
-          for (unsigned int j = 0u; j < 21u; ++j) { tracks->SetCovariance(covariance[j], j, i); }
+          // Resolve the secondary displacement well enough for native V0 publication.
+          for (unsigned int j = 0u; j < 21u; ++j) { tracks->SetCovariance(covarianceScale * covariance[j], j, i); }
           for (unsigned int j = 0u; j < 10u; ++j) { tracks->SetFieldCoefficient(field[j], j, i); }
           tracks->SetPDG(i == 0u ? 211 : -211, i);
           tracks->SetQ(i == 0u ? 1 : -1, i);
@@ -209,6 +211,22 @@ namespace {
     Require(!first.diagnostics && !first.timing, "compact defaults retained diagnostics/timing");
     Require(std::any_of(first.particles.begin(), first.particles.end(),
                         [](const KFParticle& p) { return p.GetPDG() == 310; }), "K0S publication missing");
+    for (float scale : {0.05f, 1.f}) {
+      Input shared(false, 0.f, scale);
+      auto actual = finder.Reconstruct(shared.Event(75u));
+      KFParticleTopoReconstructor native;
+      native.GetKFParticleFinder()->AddDecayToReconstructionList(310);
+      native.Init(shared.first, shared.last, false);
+      native.AddPV(shared.vertices.front());
+      native.SortTracks();
+      native.ReconstructParticles();
+      const auto countK0 = [](const std::vector<KFParticle>& particles) {
+        return std::count_if(particles.begin(), particles.end(), [](const KFParticle& p) { return p.GetPDG() == 310; });
+      };
+      Require(actual.Succeeded() && actual.candidates > 0 && countK0(native.GetParticles()) == (scale < 1.f)
+                && countK0(actual.particles) == countK0(native.GetParticles()),
+              "public K0S must match native GetParticles() on both sides of the significance cut");
+    }
     const auto saved = first;
     Input shifted(false, 10.f);
     const std::uint64_t secondId = (std::uint64_t{1} << 32u) + 1u;
